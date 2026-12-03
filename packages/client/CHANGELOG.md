@@ -1,3 +1,9 @@
+## [@helia/delegated-routing-v1-http-api-client-v9.0.3](https://github.com/ipfs/helia-delegated-routing-v1-http-api/compare/@helia/delegated-routing-v1-http-api-client-9.0.2...@helia/delegated-routing-v1-http-api-client-9.0.3) (2026-12-03)
+
+### Bug Fixes
+
+* do not cancel a locked response body on abort ([#210](https://github.com/ipfs/helia-delegated-routing-v1-http-api/issues/210)) ([73e0320](https://github.com/ipfs/helia-delegated-routing-v1-http-api/commit/73e0320aeadf630ca767a5ec257be0d4878928a9)), closes [#209](https://github.com/ipfs/helia-delegated-routing-v1-http-api/issues/209)
+
 ## [@helia/delegated-routing-v1-http-api-client-v9.0.2](https://github.com/ipfs/helia-delegated-routing-v1-http-api/compare/@helia/delegated-routing-v1-http-api-client-9.0.1...@helia/delegated-routing-v1-http-api-client-9.0.2) (2026-08-16)
 
 ### Bug Fixes
