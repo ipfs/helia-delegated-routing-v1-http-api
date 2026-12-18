@@ -74,6 +74,44 @@ const libp2p = await createLibp2p({
 await libp2p.peerRouting.findPeer(peerIdFromString('QmFoo'))
 ```
 
+### Providing
+
+Pass `provide: true` to let `contentRouting.provide(cid)` announce the node to
+the router as a provider of the CID. It is off by default because many routers
+do not accept provider records (`https://delegated-ipfs.dev` answers 405), and
+libp2p's `contentRouting.provide` fails when any of its routers fails.
+
+It sends the signed records Kubo sends ([IPIP-0526](https://github.com/ipfs/specs/pull/526)):
+`PUT /routing/v1/providers/`, schema `bitswap`, protocol `transport-bitswap`,
+AdvisoryTTL 24h, signed with the node's private key. The records carry the
+node's public addresses, or when it has none its interface addresses with the
+IP unspecified, for the router to fill in. CIDs provided in the same tick share
+requests of up to 100 CIDs each.
+
+Nothing is announced again by itself: routers keep a record for a limited time
+(often 24 hours), so call `provide` again before then for content that is still
+served.
+
+## Example
+
+```typescript
+import { delegatedRoutingV1HttpApiClientContentRouting } from '@helia/delegated-routing-v1-http-api-client'
+import { createLibp2p } from 'libp2p'
+import { CID } from 'multiformats/cid'
+
+const libp2p = await createLibp2p({
+  // other config here
+  services: {
+    delegatedRouting: delegatedRoutingV1HttpApiClientContentRouting({
+      url: 'https://example.org',
+      provide: true
+    })
+  }
+})
+
+await libp2p.contentRouting.provide(CID.parse('QmFoo'))
+```
+
 ### Caching
 
 By default, the client caches successful (200) delegated routing responses in browser environments (that support the [Cache API](https://developer.mozilla.org/en-US/docs/Web/API/Cache)) for a duration of 5 minutes. The client does this by adding an `x-cache-expires` header to the response object.

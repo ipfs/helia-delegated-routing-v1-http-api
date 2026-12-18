@@ -29,9 +29,19 @@ const options = {
       const peers = new Map()
       const ipnsGet = new Map()
       const ipnsPut = new Map()
+      // the raw bodies of PUT /routing/v1/providers/, kept as sent: their signature covers the exact Payload bytes
+      let providerPuts = []
       const echo = new EchoServer()
       echo.polka.use(body.raw({ type: 'application/vnd.ipfs.ipns-record'}))
       echo.polka.use(body.text())
+      const providersAsText = body.text({ type: 'application/json', limit: '1mb' })
+      echo.polka.use((req, res, next) => {
+        if (req.method === 'PUT' && req.url.startsWith('/routing/v1/providers')) {
+          providersAsText(req, res, next)
+          return
+        }
+        next()
+      })
       echo.polka.use(body.json())
       echo.polka.use((req, res, next) => {
         next()
@@ -245,6 +255,20 @@ const options = {
         ipnsPut.delete(req.params.peerId)
 
         res.end(record)
+      })
+      echo.polka.put('/routing/v1/providers', (req, res) => {
+        callCount++
+        providerPuts.push(req.body)
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ ProvideResults: [] }))
+      })
+      echo.polka.get('/get-provider-puts', (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify(providerPuts))
+      })
+      echo.polka.get('/reset-provider-puts', (req, res) => {
+        providerPuts = []
+        res.end()
       })
       echo.polka.get('/get-call-count', (req, res) => {
         res.end(callCount.toString())

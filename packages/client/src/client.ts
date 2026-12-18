@@ -1,4 +1,5 @@
 import { InvalidParametersError, NotFoundError, setMaxListeners } from '@libp2p/interface'
+import { peerIdFromPrivateKey } from '@libp2p/peer-id'
 import { Queue } from '@libp2p/utils'
 import { multiaddr } from '@multiformats/multiaddr'
 import { anySignal } from 'any-signal'
@@ -11,8 +12,9 @@ import { raceSignal } from 'race-signal'
 import { withArrayBuffer } from 'uint8arrays/with-array-buffer'
 import { CODE_LIBP2P_KEY } from './constants.ts'
 import { BadResponseError, InvalidRequestError } from './errors.ts'
+import { PROVIDE_ADVISORY_TTL_MS, PROVIDE_BATCH_SIZE, addrsForProviderRecord, signedProvidersBody } from './provider-record.ts'
 import type { DelegatedRoutingV1HttpApiClient as DelegatedRoutingV1HttpApiClientInterface, DelegatedRoutingV1HttpApiClientInit, GetProvidersOptions, GetPeersOptions, GetIPNSOptions, PeerRecord, DelegatedRoutingV1HttpApiClientComponents, GetClosestPeersOptions } from './index.ts'
-import type { AbortOptions, Logger } from '@libp2p/interface'
+import type { AbortOptions, Logger, PrivateKey } from '@libp2p/interface'
 import type { Multiaddr } from '@multiformats/multiaddr'
 import type { MultihashDigest } from 'multiformats/cid'
 
@@ -36,12 +38,14 @@ export class DelegatedRoutingV1HttpApiClient implements DelegatedRoutingV1HttpAp
   private cache?: Cache
   private readonly cacheTTL: number
   private log: Logger
+  private readonly components: DelegatedRoutingV1HttpApiClientComponents
 
   /**
    * Create a new DelegatedContentRouting instance
    */
   constructor (components: DelegatedRoutingV1HttpApiClientComponents, init: DelegatedRoutingV1HttpApiClientInit & { url: string | URL }) {
     this.log = components.logger.forComponent('helia:delegated-routing-v1-http-api-client')
+    this.components = components
     this.started = false
     this.shutDownController = new AbortController()
     setMaxListeners(Infinity, this.shutDownController.signal)
@@ -456,6 +460,103 @@ export class DelegatedRoutingV1HttpApiClient implements DelegatedRoutingV1HttpAp
       signal.clear()
       onFinish.resolve()
       this.log('putIPNS finished: %c', libp2pKey)
+    }
+  }
+
+  async putProviders (cids: CID[], options: AbortOptions = {}): Promise<void> {
+    const keys = [...new Set(cids.map((cid) => cid.toString()))]
+
+    if (keys.length === 0) {
+      return
+    }
+
+    // read when sending and not when constructed: libp2p sets its components
+    // after creating its services, and the node's addresses change
+    const privateKey = this.#getPrivateKey()
+    const peerId = peerIdFromPrivateKey(privateKey).toString()
+
+    for (let i = 0; i < keys.length; i += PROVIDE_BATCH_SIZE) {
+      // read for every request: the addresses can change while an earlier one is in flight
+      const addrs = addrsForProviderRecord(this.components.addressManager?.getAddresses().map((ma) => ma.toString()) ?? [], peerId)
+      const body = await signedProvidersBody({
+        peerId,
+        addrs,
+        keys: keys.slice(i, i + PROVIDE_BATCH_SIZE),
+        timestampMs: Date.now(),
+        advisoryTtlMs: PROVIDE_ADVISORY_TTL_MS
+      }, privateKey)
+
+      await this.#putProvidersBody(body, options)
+    }
+  }
+
+  #getPrivateKey (): PrivateKey {
+    const privateKey = this.components.privateKey
+
+    if (privateKey == null) {
+      throw new InvalidParametersError('Provider records are signed with the node\'s private key, which is only available when the client is created as a libp2p service')
+    }
+
+    return privateKey
+  }
+
+  async #putProvidersBody (body: string, options: AbortOptions): Promise<void> {
+    const timeoutSignal = AbortSignal.timeout(this.timeout)
+    const signal = anySignal([this.shutDownController.signal, timeoutSignal, options.signal])
+    setMaxListeners(Infinity, timeoutSignal, signal)
+    const onStart = Promise.withResolvers<void>()
+    const onFinish = Promise.withResolvers<void>()
+
+    void this.httpQueue.add(async () => {
+      onStart.resolve()
+      return onFinish.promise
+    })
+
+    // https://specs.ipfs.tech/routing/http-routing-v1/
+    const resource = `${this.url}routing/v1/providers/`
+
+    try {
+      await raceSignal(onStart.promise, signal)
+
+      const init: RequestInit = {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body,
+        signal
+      }
+
+      // not through #makeRequest: every record goes to the same URL with a
+      // different body, so two of them in flight must not be merged into one
+      this.log('outgoing request:')
+      this.logRequest(resource, init)
+      const res = await raceSignal(fetch(resource, init), signal)
+      this.log('incoming response:')
+      this.logResponse(res)
+      this.log('putProviders PUT %s %d', resource, res.status)
+
+      // drained so the connection can be reused; a body that cannot be read
+      // only costs the error message its text, but an abort or timeout while
+      // reading it still fails the call
+      const text = await raceSignal(res.text(), signal).catch((err: unknown) => {
+        if (signal.aborted) {
+          throw err
+        }
+
+        return ''
+      })
+
+      if (!res.ok) {
+        throw new BadResponseError(`PUT providers response had status ${res.status}: ${text.slice(0, 200)}`)
+      }
+    } catch (err: any) {
+      this.log.error('putProviders PUT %s error - %e', resource, err.stack)
+
+      throw err
+    } finally {
+      signal.clear()
+      onFinish.resolve()
     }
   }
 

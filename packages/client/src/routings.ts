@@ -7,9 +7,11 @@ import { CID } from 'multiformats/cid'
 import * as raw from 'multiformats/codecs/raw'
 import * as Digest from 'multiformats/hashes/digest'
 import { identity } from 'multiformats/hashes/identity'
+import { raceSignal } from 'race-signal'
 import { equals as uint8ArrayEquals } from 'uint8arrays/equals'
 import { fromString as uint8ArrayFromString } from 'uint8arrays/from-string'
-import type { DelegatedRoutingV1HttpApiClient } from './index.ts'
+import { PROVIDE_BATCH_SIZE } from './provider-record.ts'
+import type { DelegatedRoutingV1HttpApiClient, DelegatedRoutingV1HttpApiClientInit } from './index.ts'
 import type { ContentRouting, PeerRouting, AbortOptions, PeerId, PeerInfo, Provider, Startable } from '@libp2p/interface'
 
 const IPNS_PREFIX = uint8ArrayFromString('/ipns/')
@@ -18,14 +20,24 @@ function isIPNSKey (key: Uint8Array): boolean {
   return uint8ArrayEquals(key.subarray(0, IPNS_PREFIX.byteLength), IPNS_PREFIX)
 }
 
+interface QueuedProvide {
+  cid: CID
+  sent: PromiseWithResolvers<void>
+}
+
 /**
  * Wrapper class to convert [http-routing-v1 content events](https://specs.ipfs.tech/routing/http-routing-v1/#response-body) into returned values
  */
 export class DelegatedRoutingV1HttpApiClientContentRouting implements ContentRouting, Startable {
   private readonly client: DelegatedRoutingV1HttpApiClient
+  private readonly provideEnabled: boolean
+  private provideQueue: QueuedProvide[]
+  private provideFlushTimer?: ReturnType<typeof setTimeout>
 
-  constructor (client: DelegatedRoutingV1HttpApiClient) {
+  constructor (client: DelegatedRoutingV1HttpApiClient, init: Pick<DelegatedRoutingV1HttpApiClientInit, 'provide'> = {}) {
     this.client = client
+    this.provideEnabled = init.provide ?? false
+    this.provideQueue = []
   }
 
   get [contentRoutingSymbol] (): ContentRouting {
@@ -37,6 +49,12 @@ export class DelegatedRoutingV1HttpApiClientContentRouting implements ContentRou
   }
 
   async stop (): Promise<void> {
+    clearTimeout(this.provideFlushTimer)
+    this.provideFlushTimer = undefined
+    const queued = this.provideQueue
+    this.provideQueue = []
+    queued.forEach((q) => { q.sent.reject(new Error('The router was stopped before the CID was announced')) })
+
     await this.client.stop()
   }
 
@@ -60,8 +78,60 @@ export class DelegatedRoutingV1HttpApiClientContentRouting implements ContentRou
     }
   }
 
-  async provide (): Promise<void> {
-    // noop
+  /**
+   * Announces this node as a provider of the CID to the router (see
+   * `putProviders` on the client). CIDs provided in the same tick share
+   * requests of up to 100 CIDs each, and the promise settles when the request
+   * carrying this CID has been answered. Does nothing unless the `provide`
+   * option is set. Nothing is announced again by itself.
+   */
+  async provide (cid: CID, options: AbortOptions = {}): Promise<void> {
+    if (!this.provideEnabled) {
+      return
+    }
+
+    options.signal?.throwIfAborted()
+
+    const queued: QueuedProvide = { cid, sent: Promise.withResolvers<void>() }
+    // a caller whose signal aborted no longer listens
+    queued.sent.promise.catch(() => {})
+    this.provideQueue.push(queued)
+
+    if (this.provideQueue.length >= PROVIDE_BATCH_SIZE) {
+      this.#flushProvideQueue()
+    } else if (this.provideFlushTimer == null) {
+      this.provideFlushTimer = setTimeout(() => {
+        this.#flushProvideQueue()
+      }, 0)
+    }
+
+    const onAbort = (): void => {
+      // not sent yet: leave it out of the request
+      this.provideQueue = this.provideQueue.filter((q) => q !== queued)
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      await raceSignal(queued.sent.promise, options.signal)
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  #flushProvideQueue (): void {
+    clearTimeout(this.provideFlushTimer)
+    this.provideFlushTimer = undefined
+
+    while (this.provideQueue.length > 0) {
+      const batch = this.provideQueue.splice(0, PROVIDE_BATCH_SIZE)
+
+      this.client.putProviders(batch.map((q) => q.cid))
+        .then(() => {
+          batch.forEach((q) => { q.sent.resolve() })
+        }, (err: unknown) => {
+          batch.forEach((q) => { q.sent.reject(err) })
+        })
+    }
   }
 
   async cancelReprovide (): Promise<void> {
