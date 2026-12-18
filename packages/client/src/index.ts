@@ -45,6 +45,44 @@
  * await libp2p.peerRouting.findPeer(peerIdFromString('QmFoo'))
  * ```
  *
+ * ### Providing
+ *
+ * Pass `provide: true` to let `contentRouting.provide(cid)` announce the node to
+ * the router as a provider of the CID. It is off by default because many routers
+ * do not accept provider records (`https://delegated-ipfs.dev` answers 405), and
+ * libp2p's `contentRouting.provide` fails when any of its routers fails.
+ *
+ * It sends the signed records Kubo sends ([IPIP-0526](https://github.com/ipfs/specs/pull/526)):
+ * `PUT /routing/v1/providers/`, schema `bitswap`, protocol `transport-bitswap`,
+ * AdvisoryTTL 24h, signed with the node's private key. The records carry the
+ * node's public addresses, or when it has none its interface addresses with the
+ * IP unspecified, for the router to fill in. CIDs provided in the same tick share
+ * requests of up to 100 CIDs each.
+ *
+ * Nothing is announced again by itself: routers keep a record for a limited time
+ * (often 24 hours), so call `provide` again before then for content that is still
+ * served.
+ *
+ * @example
+ *
+ * ```typescript
+ * import { delegatedRoutingV1HttpApiClientContentRouting } from '@helia/delegated-routing-v1-http-api-client'
+ * import { createLibp2p } from 'libp2p'
+ * import { CID } from 'multiformats/cid'
+ *
+ * const libp2p = await createLibp2p({
+ *   // other config here
+ *   services: {
+ *     delegatedRouting: delegatedRoutingV1HttpApiClientContentRouting({
+ *       url: 'https://example.org',
+ *       provide: true
+ *     })
+ *   }
+ * })
+ *
+ * await libp2p.contentRouting.provide(CID.parse('QmFoo'))
+ * ```
+ *
  * ### Caching
  *
  * By default, the client caches successful (200) delegated routing responses in browser environments (that support the [Cache API](https://developer.mozilla.org/en-US/docs/Web/API/Cache)) for a duration of 5 minutes. The client does this by adding an `x-cache-expires` header to the response object.
@@ -100,7 +138,7 @@
 
 import { DelegatedRoutingV1HttpApiClient as DelegatedRoutingV1HttpApiClientClass } from './client.ts'
 import { DelegatedRoutingV1HttpApiClientContentRouting, DelegatedRoutingV1HttpApiClientPeerRouting } from './routings.ts'
-import type { AbortOptions, ComponentLogger, ContentRouting, PeerRouting } from '@libp2p/interface'
+import type { AbortOptions, ComponentLogger, ContentRouting, PeerRouting, PrivateKey } from '@libp2p/interface'
 import type { Multiaddr } from '@multiformats/multiaddr'
 import type { CID } from 'multiformats/cid'
 
@@ -173,10 +211,35 @@ export interface DelegatedRoutingV1HttpApiClientInit extends FilterOptions {
    * @default 'delegated-routing-v1-cache'
    */
   cacheName?: string
+
+  /**
+   * Whether `contentRouting.provide` announces this node to the router as a
+   * provider of the CID. The router has to accept signed provider records
+   * (IPIP-0526); many do not. When false it does nothing. Only used by
+   * `delegatedRoutingV1HttpApiClientContentRouting`.
+   *
+   * @default false
+   */
+  provide?: boolean
 }
 
 export interface DelegatedRoutingV1HttpApiClientComponents {
   logger: ComponentLogger
+
+  /**
+   * Signs provider records. libp2p passes it when the client runs as a libp2p
+   * service; without it, {@link DelegatedRoutingV1HttpApiClient.putProviders}
+   * throws.
+   */
+  privateKey?: PrivateKey
+
+  /**
+   * Where the addresses in provider records come from. libp2p passes it when
+   * the client runs as a libp2p service.
+   */
+  addressManager?: {
+    getAddresses(): Multiaddr[]
+  }
 }
 
 export type GetIPNSOptions = AbortOptions
@@ -219,6 +282,19 @@ export interface DelegatedRoutingV1HttpApiClient {
   putIPNS(cid: CID, record: Uint8Array, options?: AbortOptions): Promise<void>
 
   /**
+   * Announces this node as a provider of the passed CIDs, the way Kubo does:
+   * `PUT /routing/v1/providers/` with signed `bitswap` records (protocol
+   * `transport-bitswap`, AdvisoryTTL 24h), at most 100 CIDs per request, one
+   * request after the other. The records are signed with the node's private
+   * key and carry its public addresses (when it has none, its interface
+   * addresses with the IP unspecified, for the router to fill in).
+   *
+   * Needs the `privateKey` component, which libp2p passes when the client runs
+   * as a libp2p service. Rejects with the first request that fails.
+   */
+  putProviders(cids: CID[], options?: AbortOptions): Promise<void>
+
+  /**
    * Create the request/response cache used to ensure duplicate requests aren't
    * made for the same data
    */
@@ -239,7 +315,7 @@ export function delegatedRoutingV1HttpApiClient (init: DelegatedRoutingV1HttpApi
 }
 
 export function delegatedRoutingV1HttpApiClientContentRouting (init: DelegatedRoutingV1HttpApiClientInit): (components: DelegatedRoutingV1HttpApiClientComponents) => ContentRouting {
-  return (components) => new DelegatedRoutingV1HttpApiClientContentRouting(delegatedRoutingV1HttpApiClient(init)(components))
+  return (components) => new DelegatedRoutingV1HttpApiClientContentRouting(delegatedRoutingV1HttpApiClient(init)(components), init)
 }
 
 export function delegatedRoutingV1HttpApiClientPeerRouting (init: DelegatedRoutingV1HttpApiClientInit): (components: DelegatedRoutingV1HttpApiClientComponents) => PeerRouting {
